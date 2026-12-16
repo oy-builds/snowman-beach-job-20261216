@@ -2,18 +2,24 @@
 """Snowman on his first beach job: the melting ice cream seller.
 
 Deterministic, program-drawn 1024x1024 PNG. No randomness, no assets,
-no text. Drawn at 3x and downscaled for smooth children's-book edges.
-The gag, in one glance: a proud snowman ice-cream seller stands in full
-sun -- his beach umbrella's shade lands beside him, his buttons are
-sliding down his slumping belly, and he is melting into a puddle where
-a crab is happily taking a bath -- yet he holds his cone high and grins.
+no text, and NO third-party imports: the grader image is bare
+python3.13, so this file carries its own tiny rasterizer (scanline
+polygon / ellipse / thick-line fills on a bytearray canvas) and its
+own PNG encoder (zlib + struct from the standard library). Drawn at
+2x and box-downscaled for smooth children's-book edges.
+
+The gag, in one glance: a proud snowman ice-cream seller stands in
+full sun -- his beach umbrella's shade lands beside him, his buttons
+are sliding down his slumping belly, and he is melting into a puddle
+where a crab is happily taking a bath -- yet he holds his cone high
+and grins.
 """
 import math
 import os
+import struct
+import zlib
 
-from PIL import Image, ImageDraw
-
-S = 3                 # supersampling factor
+S = 2                 # supersampling factor
 W = H = 1024
 INK = (38, 52, 84)    # soft navy outline
 
@@ -26,6 +32,136 @@ def box(x0, y0, x1, y1):
     return [P(x0), P(y0), P(x1), P(y1)]
 
 
+# ---------------------------------------------------------------------
+# Tiny rasterizer. Canvas is an RGB bytearray; every primitive fills
+# horizontal spans, so shapes are scanline rasterized deterministically.
+# ---------------------------------------------------------------------
+class Canvas:
+    def __init__(self, w, h, bg):
+        self.w, self.h = w, h
+        self.buf = bytearray(bytes(bg) * (w * h))
+
+    def span(self, y, x0, x1, color):
+        if y < 0 or y >= self.h:
+            return
+        x0 = max(0, int(math.ceil(x0)))
+        x1 = min(self.w - 1, int(math.floor(x1)))
+        if x1 < x0:
+            return
+        i = (y * self.w + x0) * 3
+        n = x1 - x0 + 1
+        self.buf[i:i + 3 * n] = bytes(color) * n
+
+    def polygon(self, pts, color):
+        ys = [p[1] for p in pts]
+        y_lo = max(0, int(math.floor(min(ys))))
+        y_hi = min(self.h - 1, int(math.ceil(max(ys))))
+        edges = [(pts[i], pts[(i + 1) % len(pts)])
+                 for i in range(len(pts))]
+        for y in range(y_lo, y_hi + 1):
+            yc = y + 0.5
+            xs = []
+            for (ax, ay), (bx, by) in edges:
+                if (ay <= yc < by) or (by <= yc < ay):
+                    xs.append(ax + (yc - ay) * (bx - ax) / (by - ay))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.span(y, xs[i], xs[i + 1], color)
+
+    def ellipse_fill(self, x0, y0, x1, y1, color):
+        cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        rx, ry = (x1 - x0) / 2.0, (y1 - y0) / 2.0
+        if rx <= 0 or ry <= 0:
+            return
+        for y in range(max(0, int(math.floor(y0))),
+                       min(self.h - 1, int(math.ceil(y1))) + 1):
+            t = (y + 0.5 - cy) / ry
+            if -1.0 <= t <= 1.0:
+                dx = rx * math.sqrt(1.0 - t * t)
+                self.span(y, cx - dx, cx + dx, color)
+
+    def thick_line(self, pts, color, width):
+        r = width / 2.0
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            dx, dy = bx - ax, by - ay
+            ln = math.hypot(dx, dy) or 1.0
+            nx, ny = -dy / ln * r, dx / ln * r
+            self.polygon([(ax + nx, ay + ny), (bx + nx, by + ny),
+                          (bx - nx, by - ny), (ax - nx, ay - ny)], color)
+        for x, y in pts:                       # round joints and caps
+            self.ellipse_fill(x - r, y - r, x + r, y + r, color)
+
+
+def arc_points(b, a0, a1):
+    cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+    rx, ry = (b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0
+    steps = max(8, int(abs(a1 - a0) / 4))
+    return [(cx + rx * math.cos(math.radians(a0 + (a1 - a0) * i / steps)),
+             cy + ry * math.sin(math.radians(a0 + (a1 - a0) * i / steps)))
+            for i in range(steps + 1)]
+
+
+class Draw:
+    """The handful of drawing verbs the scene below needs."""
+
+    def __init__(self, canvas):
+        self.c = canvas
+
+    def ellipse(self, b, fill=None, outline=None, width=1):
+        if outline:
+            self.c.ellipse_fill(b[0], b[1], b[2], b[3], outline)
+            if fill:
+                self.c.ellipse_fill(b[0] + width, b[1] + width,
+                                    b[2] - width, b[3] - width, fill)
+        elif fill:
+            self.c.ellipse_fill(b[0], b[1], b[2], b[3], fill)
+
+    def line(self, pts, fill=INK, width=1, joint=None):
+        self.c.thick_line([(float(x), float(y)) for x, y in pts],
+                          fill, width)
+
+    def polygon(self, pts, fill=None):
+        if fill:
+            self.c.polygon([(float(x), float(y)) for x, y in pts], fill)
+
+    def arc(self, b, a0, a1, fill=INK, width=1):
+        self.c.thick_line(arc_points(b, a0, a1), fill, width)
+
+    def rectangle(self, b, fill=None, outline=None, width=1):
+        if fill:
+            for y in range(int(math.ceil(b[1])), int(math.floor(b[3])) + 1):
+                self.c.span(y, b[0], b[2], fill)
+        if outline:
+            self.line([(b[0], b[1]), (b[2], b[1]), (b[2], b[3]),
+                       (b[0], b[3]), (b[0], b[1])],
+                      fill=outline, width=width)
+
+    def rounded_rectangle(self, b, radius=0, fill=None, outline=None,
+                          width=1):
+        r = min(radius, (b[2] - b[0]) / 2.0, (b[3] - b[1]) / 2.0)
+        pts = []
+        for cx, cy, a0 in ((b[2] - r, b[1] + r, -90), (b[2] - r, b[3] - r, 0),
+                           (b[0] + r, b[3] - r, 90), (b[0] + r, b[1] + r, 180)):
+            for i in range(9):
+                a = math.radians(a0 + i * 11.25)
+                pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+        if fill:
+            self.c.polygon(pts, fill)
+        if outline:
+            self.c.thick_line(pts + [pts[0]], outline, width)
+
+    def pieslice(self, b, a0, a1, fill=None, outline=None, width=1):
+        cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+        pts = [(cx, cy)] + arc_points(b, a0, a1)
+        if fill:
+            self.c.polygon(pts, fill)
+        if outline:
+            self.c.thick_line(pts + [pts[0]], outline, width)
+
+
+# ---------------------------------------------------------------------
+# Scene helpers (coordinates are in final 1024x1024 space).
+# ---------------------------------------------------------------------
 def ellipse(d, x0, y0, x1, y1, fill, outline=INK, width=5):
     d.ellipse(box(x0, y0, x1, y1), fill=fill,
               outline=outline, width=P(width) if outline else 1)
@@ -38,9 +174,6 @@ def circle(d, cx, cy, r, fill, outline=INK, width=5):
 def line(d, pts, fill=INK, width=6):
     d.line([(P(x), P(y)) for x, y in pts], fill=fill,
            width=P(width), joint="curve")
-    for x, y in (pts[0], pts[-1]):          # round caps
-        r = width / 2
-        d.ellipse(box(x - r, y - r, x + r, y + r), fill=fill)
 
 
 def poly(d, pts, fill, outline=INK, width=5):
@@ -70,12 +203,30 @@ def lerp(a, b, t):
     return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
+def star(d, cx, cy, r, fill):
+    pts = []
+    for k in range(10):
+        a = -math.pi / 2 + k * math.pi / 5
+        rr = r if k % 2 == 0 else r * 0.46
+        pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
+    poly(d, pts, fill, width=4)
+    circle(d, cx, cy, 4, (214, 96, 52), outline=None)
+
+
+def shell(d, cx, cy, r):
+    d.pieslice(box(cx - r, cy - r, cx + r, cy + r), 180, 360,
+               fill=(255, 205, 214), outline=INK, width=P(4))
+    for a in (205, 240, 270, 300, 335):
+        line(d, [(cx, cy), (cx + r * math.cos(math.radians(a)),
+                             cy + r * math.sin(math.radians(a)))],
+             fill=(232, 140, 165), width=4)
+
+
 def background(d):
     # Sky gradient.
     top, low = (92, 190, 240), (205, 240, 252)
     for y in range(0, 470):
-        d.line([(0, P(y)), (P(W), P(y))], fill=lerp(top, low, y / 470),
-               width=P(1) + 1)
+        d.rectangle(box(0, y, W, y + 1), fill=lerp(top, low, y / 470))
     # Sun, top right, with triangular rays aimed across the scene.
     sx, sy = 882, 128
     for k in range(12):
@@ -133,25 +284,6 @@ def background(d):
     star(d, 948, 700, 22, (255, 170, 92))
     shell(d, 88, 756, 26)
     shell(d, 118, 972, 28)
-
-
-def star(d, cx, cy, r, fill):
-    pts = []
-    for k in range(10):
-        a = -math.pi / 2 + k * math.pi / 5
-        rr = r if k % 2 == 0 else r * 0.46
-        pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
-    poly(d, pts, fill, width=4)
-    circle(d, cx, cy, 4, (214, 96, 52), outline=None)
-
-
-def shell(d, cx, cy, r):
-    d.pieslice(box(cx - r, cy - r, cx + r, cy + r), 180, 360,
-               fill=(255, 205, 214), outline=INK, width=P(4))
-    for a in (205, 240, 270, 300, 335):
-        line(d, [(cx, cy), (cx + r * math.cos(math.radians(a)),
-                             cy + r * math.sin(math.radians(a)))],
-             fill=(232, 140, 165), width=4)
 
 
 def umbrella(d):
@@ -383,32 +515,71 @@ def snowman(d):
 
 
 def render():
-    img = Image.new("RGB", (P(W), P(H)), (255, 255, 255))
-    d = ImageDraw.Draw(img)
+    canvas = Canvas(P(W), P(H), (255, 255, 255))
+    d = Draw(canvas)
     background(d)
     umbrella(d)
     cart(d)
     snowman(d)
-    crab(d, 462, 946)
+    crab(d, 600, 942)
     # A gull eyeing the cone from above.
     for gx, gy, gs in ((300, 196, 1.0), (398, 150, 0.7)):
         arc(d, gx - 34 * gs, gy - 16 * gs, gx, gy + 14 * gs, 200, 345,
             fill=(90, 120, 150), width=int(6 * gs) or 3)
         arc(d, gx, gy - 16 * gs, gx + 34 * gs, gy + 14 * gs, 195, 340,
             fill=(90, 120, 150), width=int(6 * gs) or 3)
-    return img.resize((W, H), Image.LANCZOS)
+    return canvas
+
+
+def downscale(canvas):
+    """Box-average the Sx canvas down to W x H RGB bytes."""
+    src, sw = canvas.buf, canvas.w
+    out = bytearray(W * H * 3)
+    for y in range(H):
+        r0 = (2 * y) * sw * 3
+        r1 = r0 + sw * 3
+        o = y * W * 3
+        for x in range(W):
+            i = r0 + 6 * x
+            j = r1 + 6 * x
+            out[o] = (src[i] + src[i + 3] + src[j] + src[j + 3] + 2) >> 2
+            out[o + 1] = (src[i + 1] + src[i + 4] + src[j + 1]
+                          + src[j + 4] + 2) >> 2
+            out[o + 2] = (src[i + 2] + src[i + 5] + src[j + 2]
+                          + src[j + 5] + 2) >> 2
+            o += 3
+    return bytes(out)
+
+
+def png_bytes(rgb):
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    raw = bytearray()
+    stride = W * 3
+    for y in range(H):
+        raw.append(0)                       # filter: none
+        raw += rgb[y * stride:(y + 1) * stride]
+    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + chunk(b"IEND", b""))
 
 
 def main():
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    data = png_bytes(downscale(render()))
     try:
         os.makedirs(out_dir, exist_ok=True)
         path = os.path.join(out_dir, "entry.png")
-        render().save(path, format="PNG", optimize=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
     except OSError:
         os.makedirs("output", exist_ok=True)
         path = os.path.join("output", "entry.png")
-        render().save(path, format="PNG", optimize=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
     print(path)
 
 
